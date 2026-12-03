@@ -20,6 +20,35 @@ Legacy 的评分器、聚合、graph alpha、LRFU 和 Query/replay 上限保存�
 可选只代表程序声明了分层能力，模型、KV 格式或草稿组合仍需检查配置。
 旧配置中的不可用策略（包括旧版 NInfer）保持原值并阻止启动；可切回 Legacy，已填写的参数仍会保留。
 
+## 紧凑 RoPE
+
+在 NInfer 的命令行增加 `--kvmem-re-rope`，可让文本注意力使用连续的缓存槽作为 RoPE 位置。支持 `legacy` 和 `layerwise` 两种召回策略，以及 `bf16`、`int8`、`fp8`、`rk8v4`、`rk4v4`、`rk4v4-e8`、`rk2v4-e8`、`nvfp4` 和 `k8v4`。各格式沿用其原生注意力的硬件要求。适用于单 GPU、原生 64 维无缩放 RoPE 的 Qwen 文本模型，支持普通解码和 MTP。
+
+默认使用原生 KV 编码。每层每个 token 增加一个由所有 KV head 共用的 4 字节位置。页留在原位时可直接复用，移动时按位置差旋转 K。同一块连续调整达到上限后，下次移动从归档中的首次编码和原位置重建。冷页同样走归档。V 和 V 的尺度按原字节搬运。新 Q/K 使用紧凑坐标。
+
+`--kvmem-re-rope-reuse-limit N` 可覆盖按 K 编码设置的默认上限。BF16、INT8 与 RK8V4 为 32，FP8 与 K8V4 为 8，NVFP4 与 RK4V4 为 2，RK4V4-E8 为 1，RK2V4-E8 为 0。0 表示每次移动均从归档重建。低位量化即使只调整一次也会有额外舍入。需要从完整归一化 K 重建时可用 `--kvmem-re-rope-source bf16`，此时每个 token、每个 KV head 增加 512 字节。两种模式和不同上限有独立的缓存标识。
+
+### RTX 4090 上的 RULER 和 LongMemEval-S 结果
+
+下表记录升级前 NInfer 源码树 `c83c48d` 的实测成绩。
+
+以下 NInfer 实验使用 Qwen3.8-27B NVFP4、FP8 KV、64-token 物理页和原生紧凑 RoPE，页内位置调整上限为 8。每个请求在单张 RTX 4090 上运行。文档预填充使用半衰期为 32,768 token 的 lift，最终 Query 的第 3、7、11、15 层共享全局 Mean-K 选页，其余 12 个注意力层分别选页。各 NInfer 组都开启了 re-RoPE，组间对照衡量页内评分方式。
+
+| RULER 官方分数 | 题数 | NInfer 整页 64 | NInfer 32+32 max | 历史 vLLM 逐层 Mean-K |
+|---|---:|---:|---:|---:|
+| 全部 | 130 | 86.67 | 90.51 | 93.50 |
+| 大海捞针（NIAH） | 80 | 89.38 | 93.13 | 97.19 |
+| 其余题型 | 50 | 82.33 | 86.33 | 87.60 |
+
+RULER 每类取原始编号 0–9 的 10 题。三组的输入 token、问题区间、参考答案和采样参数逐题一致，按官方规则只评最终回答，再对题型取平均。32+32 max 相对整页评分有 13 题提高、5 题降低、112 题同分，整体提升 3.85 分。三组的选页预算均为 36,864 token。NInfer 的生成预留为 4,096，历史 vLLM 的生成 KV 预算为 16,384，vLLM 可独立选择 32-token 块。
+
+| LongMemEval-S 答对数 | NInfer 32+32 sum | NInfer 32+32 max | 历史 vLLM combined |
+|---|---:|---:|---:|
+| 完整 500 题 | 未跑满 | 441/500（88.20%） | 454/500（90.80%） |
+| sum 停测时已完成的 337 道同题 | 299/337（88.72%） | 298/337（88.43%） | 299/337（88.72%） |
+
+LongMemEval-S 三组均使用 16,384 token 选页预算和 8,192 token 生成预算，采用官方提示词和 DeepSeek Flash 判分。337 道同题中，max 相对 sum 多答对 11 题、少答对 12 题，其余 314 题同分。完整 500 题中，NInfer max 和 vLLM 分别单独答对 15 题和 28 题。
+
 ## 实验性混合 Query 评分
 
 NInfer dense Qwen 27B 可设置 `NINFER_LAYERWISE_HYBRID_QUERY=1`：最终 Query 在模型层 **3、7、11、15**（从 0 编号）按各层已接受的 prefill attention `mass / exposure` 排序；沿用 Pressure 的衰减、曝光归一化和同分时偏向较新页的规则。候选仅限该层此时驻留的历史页，已淘汰的冷页不能借用残留统计重新进入。必选 sink／recent／显式保留页仍计入相同历史预算；统计缺失、必选页已不驻留或候选不足时明确报错。
@@ -52,8 +81,9 @@ NInfer dense Qwen 27B 可设置 `NINFER_LAYERWISE_HYBRID_QUERY=1`：最终 Query
 | `LayerwiseMtpHistory` | `--kvmem-layerwise-mtp-history upstream-global\|first-layer` | NInfer 缺省 first-layer；其他 worker 以能力声明为准 |
 | `LayerwiseActivationRamMiB` | `--kvmem-layerwise-activation-ram-mib` | 所选后端的原生默认值 |
 | `LayerwiseActivationDiskMiB` | `--kvmem-layerwise-activation-disk-mib` | 所选后端的原生默认值 |
-| `LayerwiseStagingMiB` | `--kvmem-layerwise-staging-mib` | 所选后端的原生默认值 |
+| `LayerwiseStagingMiB` | `--kvmem-layerwise-staging-mib auto\|N` | 新版 NInfer 根据模型、Query tile 与传输下限自动计算，显式 MiB 数值是硬上限 |
 | `LayerwiseCheckpointTarget` | `--kvmem-layerwise-checkpoint-target N` | 支持该选项的 NInfer worker 默认保留 10 个热检查点，可设为 1–256 |
+| `LayerwiseSampleThinking` | `--kvmem-layerwise-sample-thinking` / `--no-kvmem-layerwise-sample-thinking` | 支持该选项的 NInfer worker 默认开启（采样思考与非思考输出）；关闭后仅采样非思考输出，Pressure 仍保护新追加的尾部页 |
 | `LayerwiseMetadataMiB` | `--kvmem-layerwise-metadata-mib auto\|N` | 新版 NInfer 根据模型自动计算，显式 MiB 数值是硬上限 |
 | `LayerwiseActivationMetadataMiB` | `--kvmem-layerwise-activation-metadata-mib` | 所选后端的原生默认值 |
 
@@ -78,8 +108,12 @@ NInfer dense Qwen 27B 可设置 `NINFER_LAYERWISE_HYBRID_QUERY=1`：最终 Query
 
 Layerwise 起点使用历史预算 K=32768、追加预留 G=1024、canonical RAM 16384 MiB；
 显式参数优先。Radiance 新启动的 prefill 缺省为 256；显式 512 和历史比较协议不变。
-K/G 和显式 sink/recent 必须按该后端块大小对齐，不能靠启动器取整改变含义。
-sink/recent 留空使用原生 auto；显式 `0` 原样传递。完整 Query evaluation 的准入仍由原生请求计划验证。
+NInfer 启动器将 K/G 向下对齐到 64-token 块；所有后端与召回策略共用统一的 sink/recent 保留带契约：
+留空、`auto` 或 `0` 均走对称 auto 公式（`clamp(ceil(1% * K), 1024, 2048)` 向上对齐到块，且不超过 `max(1, (K/block)/4)` 块，各至少 1 块），
+显式正数按后端块大小向上对齐，且 `sink + recent <= K`、`K >= 2 * block`。
+Prefill 向下对齐到 64-token 块并受 G 限制，填 `0` 时先按自动值 1024 计算。配置检查显示请求值和生效值。
+其他后端的 Layerwise K/G 仍须按其块大小填写；显式正数 sink/recent 与所有后端一样向上对齐到整块。
+完整 Query evaluation 的准入仍由原生请求计划验证。
 普通 rolling 的 G 最低块数由该 worker 的能力契约声明，不假设所有后端都为一块或三块。
 
 例如，以下结构化配置选择文本、无草稿的 NInfer Layerwise；路径与 GPU UUID 需换为本机值：
@@ -164,7 +198,7 @@ Layerwise 的单 GPU 普通目标或 DFlash2 路径，默认在 GPU 内整理已
 
 未完成的搬运持有自己的复制流、完成事件和已计费的元数据；该请求暂时让出执行，其他就绪请求仍可调度。原生地址在此期间不发布有效覆盖，完成后才校验请求版本和 lane epoch 并发布全部目标层。取消或失败先排空复制流，再使未完成的目标失效。部分 prefill 进度按实际切分累计服务预算，纯等待不消耗计算配额。
 
-归档新接受的 KV、选页和建立共享页写入保护仍发生在提交前；本改动没有把所有准备工作移到后台。在 Qwen3.5 系列的 NInfer 后端，执行新 Query 的请求可以用满配置的历史预算 K。生成时按实际接受的 token 占用剩余窗口，到达物理块边界后按需执行 Pressure。没有新 Query 的请求仍按声明输出上限预留空间。分析刷新性能应核对实际刷新事件，并单独观察混合 prefill/decode。
+归档新接受的 KV、选页和建立共享页写入保护仍发生在提交前；本改动没有把所有准备工作移到后台。在 Qwen3.5 系列的 NInfer 后端，预填充、缓存恢复和解码都使用配置的历史预算 K 和追加空间 Gen。解码按实际接受的 token 占用剩余设备窗口，到达物理块边界后按需执行驻留页 Pressure。驻留页 Pressure 会按层保护新追加到 Gen 空间的尾部页（及 `RecentTokens` 尾部保护范围，受 `Budget - Sink` 约束），从旧的 Budget 驻留页中淘汰低分页；解码期默认同时采样思考与非思考输出（`--kvmem-layerwise-sample-thinking`，可通过 `--no-kvmem-layerwise-sample-thinking` 或控制台 `LayerwiseSampleThinking` 关闭思考期采样）。请求的输出上限继续约束生成长度，设备选页预算由 K 决定。分析刷新性能应核对实际刷新事件，并单独观察混合 prefill/decode。
 
 排障对照可设置 `NINFER_RESIDENT_LAYER_PRESSURE=0` 恢复 Host 搬运，或设置 `NINFER_ASYNC_LAYER_PRESSURE=0` 保留 GPU 搬运但等待完成。`NINFER_LAYER_RESTORE_PIPELINE=0` 关闭 Host 恢复的双缓冲。清除变量恢复默认；`NINFER_TIME_LAYER_REFRESH=1` 仅用于阶段计时，性能对照应关闭计时。
 
